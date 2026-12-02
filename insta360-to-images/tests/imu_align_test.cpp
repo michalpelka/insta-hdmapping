@@ -1,5 +1,6 @@
 #include "insta360/imu_align.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -26,19 +27,49 @@ double angular_speed(double t) {
     return w;
 }
 
-// Samples angular_speed on the true timeline, stamped by a clock that reads
-// `clock_ahead_s` ahead of the truth, with a little sensor noise.
+// Motion that never stops for long: a burst of varying size every ~1.7 s, so every
+// window of a long clip has something to time.
+double busy_angular_speed(double t) {
+    double w = 0.05;
+    int first = std::max(0, static_cast<int>(std::floor((t - 3.0) / 1.7)));
+    for (int i = first; i <= first + 4; ++i) {
+        double centre = 1.7 * i + 0.4 * std::sin(1.3 * i);
+        double height = 0.5 + 0.45 * (i % 5) + 0.3 * (i % 3);
+        double d = (t - centre) / 0.35;
+        w += height * std::exp(-d * d);
+    }
+    return w;
+}
+
+const int64_t kEpochNs = 1'789'125'000'000'000'000;
+
+// Where a clock that reads `clock_ahead_s` ahead of the truth and runs
+// `clock_rate_error` fast (2e-5 = 20 ppm) stamps the true instant t.
+int64_t stamp_ns(double t, double clock_ahead_s, double clock_rate_error) {
+    return kEpochNs + static_cast<int64_t>(std::llround((t * (1.0 + clock_rate_error) + clock_ahead_s) * 1e9));
+}
+
+// Samples `speed` on the true timeline, stamped by such a clock, with a little sensor noise.
 GyroSeries sample(double start_s, double end_s, double rate_hz, double clock_ahead_s,
-                  unsigned seed) {
+                  unsigned seed, double clock_rate_error = 0.0,
+                  double (*speed)(double) = angular_speed) {
     std::mt19937 rng(seed);
     std::normal_distribution<double> noise(0.0, 0.01);
     GyroSeries series;
-    const int64_t epoch_ns = 1'789'125'000'000'000'000;
     for (double t = start_s; t < end_s; t += 1.0 / rate_hz) {
-        series.t_ns.push_back(epoch_ns + static_cast<int64_t>(std::llround((t + clock_ahead_s) * 1e9)));
-        series.magnitude_radps.push_back(angular_speed(t) + noise(rng));
+        series.t_ns.push_back(stamp_ns(t, clock_ahead_s, clock_rate_error));
+        series.magnitude_radps.push_back(speed(t) + noise(rng));
     }
     return series;
+}
+
+// How far, in seconds, `alignment` puts the camera's stamp of true instant t from t.
+double mapping_error_s(const TimeAlignment& alignment, double t, double clock_ahead_s,
+                       double clock_rate_error) {
+    int64_t camera_ns = stamp_ns(t, clock_ahead_s, clock_rate_error);
+    double mapped_ns = static_cast<double>(camera_ns - kEpochNs) + alignment.offset_s * 1e9 +
+                       alignment.skew * static_cast<double>(camera_ns - alignment.anchor_ns);
+    return (mapped_ns - t * 1e9) / 1e9;
 }
 
 }  // namespace
@@ -74,6 +105,48 @@ TEST(align_gyro_magnitudes_with_infinite_lag_finds_a_large_offset) {
     TimeAlignment result = align_gyro_magnitudes(reference, camera, inf);
     CHECK_NEAR(result.offset_s, -3600.0, 0.001);
     CHECK(!result.at_search_edge);
+}
+
+TEST(fit_clock_skew_recovers_a_known_drift) {
+    // Camera 0.5 s ahead and 20 ppm fast over two minutes: 2.4 ms of drift, which a
+    // single offset can only split down the middle.
+    const double ahead = 0.5, rate_error = 20e-6;
+    GyroSeries reference = sample(1.0, 119.0, 400.0, 0.0, 9, 0.0, busy_angular_speed);
+    GyroSeries camera = sample(0.0, 120.0, 1000.0, ahead, 10, rate_error, busy_angular_speed);
+    TimeAlignment initial = align_gyro_magnitudes(reference, camera, 10.0);
+    CHECK(std::abs(mapping_error_s(initial, 110.0, ahead, rate_error)) > 0.5e-3);
+
+    TimeAlignment fitted = fit_clock_skew(reference, camera, initial);
+    CHECK(fitted.skew_windows >= 10);
+    CHECK_NEAR(fitted.skew, -rate_error, 2e-6);
+    CHECK(fitted.skew_residual_s < 0.2e-3);
+    CHECK(fitted.skew_stderr > 0.0 && fitted.skew_stderr < 2e-6);
+    for (double t : {10.0, 60.0, 110.0}) {
+        CHECK_NEAR(mapping_error_s(fitted, t, ahead, rate_error), 0.0, 0.2e-3);
+    }
+    CHECK_NEAR(fitted.correlation, initial.correlation, 1e-12);
+}
+
+TEST(fit_clock_skew_finds_no_drift_when_there_is_none) {
+    GyroSeries reference = sample(1.0, 119.0, 400.0, 0.0, 11, 0.0, busy_angular_speed);
+    GyroSeries camera = sample(0.0, 120.0, 1000.0, -1.25, 12, 0.0, busy_angular_speed);
+    TimeAlignment fitted =
+        fit_clock_skew(reference, camera, align_gyro_magnitudes(reference, camera, 10.0));
+    CHECK(fitted.skew_windows >= 10);
+    CHECK_NEAR(fitted.skew, 0.0, 2e-6);
+    CHECK_NEAR(mapping_error_s(fitted, 60.0, -1.25, 0.0), 0.0, 0.2e-3);
+}
+
+TEST(fit_clock_skew_falls_back_on_a_short_clip) {
+    // 13 s of overlap holds one 10 s window: too few for a line.
+    GyroSeries reference = sample(1.0, 14.0, 200.0, 0.0, 13);
+    GyroSeries camera = sample(0.0, 15.0, 1000.0, 0.3, 14, 20e-6);
+    TimeAlignment initial = align_gyro_magnitudes(reference, camera, 10.0);
+    TimeAlignment fitted = fit_clock_skew(reference, camera, initial);
+    CHECK_EQ(fitted.skew_windows, 0);
+    CHECK(fitted.skew == 0.0);
+    CHECK(fitted.offset_s == initial.offset_s);
+    CHECK_EQ(fitted.anchor_ns, initial.anchor_ns);
 }
 
 TEST(read_gyro_csv_dir_merges_mandeye_and_own_formats) {

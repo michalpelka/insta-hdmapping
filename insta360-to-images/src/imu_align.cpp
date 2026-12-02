@@ -114,11 +114,16 @@ struct Score {
     size_t n = 0;
 };
 
-// Pearson r between reference(k) and camera(k + lag) over the grid points both cover.
-Score correlate(const Grid& ref, const Grid& cam, int64_t lag) {
-    int64_t k_begin = std::max(ref.k0, cam.k0 - lag);
-    int64_t k_end = std::min(ref.k0 + static_cast<int64_t>(ref.values.size()),
-                             cam.k0 + static_cast<int64_t>(cam.values.size()) - lag);
+constexpr int64_t kAllBefore = std::numeric_limits<int64_t>::min();
+constexpr int64_t kAllAfter = std::numeric_limits<int64_t>::max();
+
+// Pearson r between reference(k) and camera(k + lag) over the grid points both cover,
+// limited to reference points k_lo <= k < k_hi.
+Score correlate(const Grid& ref, const Grid& cam, int64_t lag, int64_t k_lo = kAllBefore,
+                int64_t k_hi = kAllAfter) {
+    int64_t k_begin = std::max({ref.k0, cam.k0 - lag, k_lo});
+    int64_t k_end = std::min({ref.k0 + static_cast<int64_t>(ref.values.size()),
+                              cam.k0 + static_cast<int64_t>(cam.values.size()) - lag, k_hi});
     double sa = 0, sb = 0, saa = 0, sbb = 0, sab = 0;
     size_t n = 0;
     for (int64_t k = k_begin; k < k_end; ++k) {
@@ -148,16 +153,32 @@ struct Peak {
     Score score;
 };
 
-Peak search(const Grid& ref, const Grid& cam, int64_t lag_min, int64_t lag_max, size_t min_n) {
+Peak search(const Grid& ref, const Grid& cam, int64_t lag_min, int64_t lag_max, size_t min_n,
+            int64_t k_lo = kAllBefore, int64_t k_hi = kAllAfter) {
     Peak best;
     for (int64_t lag = lag_min; lag <= lag_max; ++lag) {
-        Score s = correlate(ref, cam, lag);
+        Score s = correlate(ref, cam, lag, k_lo, k_hi);
         if (s.n >= min_n && s.r > best.score.r) {
             best.lag = lag;
             best.score = s;
         }
     }
     return best;
+}
+
+// Sub-step lag: the vertex of the parabola through the peak and its two neighbours,
+// or the peak itself when they do not bracket a maximum.
+double refine_peak(const Grid& ref, const Grid& cam, const Peak& peak, int64_t k_lo = kAllBefore,
+                   int64_t k_hi = kAllAfter) {
+    double lag = static_cast<double>(peak.lag);
+    Score left = correlate(ref, cam, peak.lag - 1, k_lo, k_hi);
+    Score right = correlate(ref, cam, peak.lag + 1, k_lo, k_hi);
+    double denom = left.r - 2 * peak.score.r + right.r;
+    if (left.n > 0 && right.n > 0 && denom < 0) {
+        double shift = 0.5 * (left.r - right.r) / denom;
+        if (std::abs(shift) <= 1.0) lag += shift;
+    }
+    return lag;
 }
 
 // The <prefix>*.csv files directly in `dir`, sorted by name; none if `dir` is absent.
@@ -269,14 +290,7 @@ TimeAlignment align_gyro_magnitudes(const GyroSeries& reference, const GyroSerie
     if (fine.score.n == 0) fine = {coarse.lag * ratio, coarse.score};
 
     // Sub-millisecond: vertex of the parabola through the peak and its neighbours.
-    double lag_steps = static_cast<double>(fine.lag);
-    Score left = correlate(ref, cam, fine.lag - 1);
-    Score right = correlate(ref, cam, fine.lag + 1);
-    double denom = left.r - 2 * fine.score.r + right.r;
-    if (left.n > 0 && right.n > 0 && denom < 0) {
-        double shift = 0.5 * (left.r - right.r) / denom;
-        if (std::abs(shift) <= 1.0) lag_steps += shift;
-    }
+    double lag_steps = refine_peak(ref, cam, fine);
 
     // camera(t + lag) matches reference(t), so the camera clock reads `lag` ahead and
     // its timestamps need `-lag` to land on the reference clock.
@@ -285,6 +299,124 @@ TimeAlignment align_gyro_magnitudes(const GyroSeries& reference, const GyroSerie
     result.correlation = fine.score.r;
     result.overlap_s = fine.score.n * fine_ns / 1e9;
     result.at_search_edge = bounded && std::abs(coarse.lag) >= max_lag;
+    // The middle of the overlap, on the camera clock.
+    const int64_t k_begin = std::max(ref.k0, cam.k0 - fine.lag);
+    const int64_t k_end = std::min(ref.k0 + static_cast<int64_t>(ref.values.size()),
+                                   cam.k0 + static_cast<int64_t>(cam.values.size()) - fine.lag);
+    result.anchor_ns = ((k_begin + k_end) / 2 + fine.lag) * fine_ns;
+    return result;
+}
+
+TimeAlignment fit_clock_skew(const GyroSeries& reference, const GyroSeries& camera,
+                             const TimeAlignment& initial, double window_s) {
+    // A window this poorly matched has too little motion to time anything.
+    const double min_window_r = 0.8;
+    const int64_t step_ns = 1'000'000;
+
+    TimeAlignment result = initial;
+    result.skew = 0.0;
+    result.skew_windows = 0;
+    result.skew_residual_s = 0.0;
+    result.skew_stderr = 0.0;
+    if (reference.t_ns.size() < 2 || camera.t_ns.size() < 2 || !(window_s > 0)) return result;
+
+    Grid ref = resample(reference, step_ns);
+    Grid cam = resample(camera, step_ns);
+    if (ref.values.empty() || cam.values.empty()) return result;
+
+    // The stretch, in reference grid points, that both series cover at the initial lag.
+    const int64_t lag0 = std::llround(-initial.offset_s * 1e9 / step_ns);
+    const int64_t k_begin = std::max(ref.k0, cam.k0 - lag0);
+    const int64_t k_end = std::min(ref.k0 + static_cast<int64_t>(ref.values.size()),
+                                   cam.k0 + static_cast<int64_t>(cam.values.size()) - lag0);
+    const int64_t window = std::max<int64_t>(2, std::llround(window_s * 1e9 / step_ns));
+    if (k_end - k_begin < window) return result;
+    // Room for 100 ppm of drift across the whole overlap, on top of the initial lag's
+    // own uncertainty.
+    const int64_t radius = 20 + static_cast<int64_t>(std::ceil(1e-4 * (k_end - k_begin)));
+
+    // Per window: its centre on the camera clock, in seconds after `base_ns`, and the
+    // offset that lands it on the reference clock.
+    const int64_t base_ns = (k_begin + lag0) * step_ns;
+    struct WindowOffset {
+        double t_s;
+        double offset_s;
+    };
+    std::vector<WindowOffset> windows;
+    for (int64_t lo = k_begin; lo + window / 2 <= k_end; lo += window) {
+        const int64_t hi = std::min(lo + window, k_end);
+        const size_t min_n = static_cast<size_t>(window / 2);
+        Peak peak = search(ref, cam, lag0 - radius, lag0 + radius, min_n, lo, hi);
+        if (peak.score.n == 0 || peak.score.r < min_window_r) continue;
+        if (std::abs(peak.lag - lag0) >= radius) continue;  // pinned to the edge: not a peak
+        double lag = refine_peak(ref, cam, peak, lo, hi);
+        double centre = 0.5 * static_cast<double>(lo + hi) - static_cast<double>(k_begin);
+        windows.push_back({(centre + lag - static_cast<double>(lag0)) * step_ns / 1e9,
+                           -lag * step_ns / 1e9});
+    }
+
+    struct Line {
+        double mean_t = 0.0;  // the fit's pivot
+        double offset = 0.0;  // offset at mean_t
+        double slope = 0.0;
+        double sxx = 0.0;  // spread of the window times, for the slope's standard error
+        bool ok = false;
+        double at(double t) const { return offset + slope * (t - mean_t); }
+    };
+    auto fit = [](const std::vector<WindowOffset>& points) {
+        Line line;
+        if (points.size() < 3) return line;
+        for (const auto& p : points) {
+            line.mean_t += p.t_s;
+            line.offset += p.offset_s;
+        }
+        line.mean_t /= static_cast<double>(points.size());
+        line.offset /= static_cast<double>(points.size());
+        double sxx = 0.0, sxy = 0.0;
+        for (const auto& p : points) {
+            sxx += (p.t_s - line.mean_t) * (p.t_s - line.mean_t);
+            sxy += (p.t_s - line.mean_t) * (p.offset_s - line.offset);
+        }
+        if (!(sxx > 0)) return line;
+        line.slope = sxy / sxx;
+        line.sxx = sxx;
+        line.ok = true;
+        return line;
+    };
+
+    Line line = fit(windows);
+    if (!line.ok) return result;
+
+    // One pass of outlier rejection: a window spoiled by a clipped gyro spike or a
+    // dropout can sit milliseconds off the line.
+    std::vector<double> abs_residuals;
+    for (const auto& p : windows) abs_residuals.push_back(std::abs(p.offset_s - line.at(p.t_s)));
+    std::vector<double> sorted = abs_residuals;
+    std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
+    const double threshold = std::max(3.0 * 1.4826 * sorted[sorted.size() / 2], 0.2e-3);
+    std::vector<WindowOffset> kept;
+    for (size_t i = 0; i < windows.size(); ++i) {
+        if (abs_residuals[i] <= threshold) kept.push_back(windows[i]);
+    }
+    if (kept.size() < windows.size()) {
+        Line refit = fit(kept);
+        if (refit.ok) {
+            line = refit;
+            windows = kept;
+        }
+    }
+
+    double sum_sq = 0.0;
+    for (const auto& p : windows) {
+        double r = p.offset_s - line.at(p.t_s);
+        sum_sq += r * r;
+    }
+    result.offset_s = line.offset;
+    result.skew = line.slope;
+    result.anchor_ns = base_ns + std::llround(line.mean_t * 1e9);
+    result.skew_windows = static_cast<int>(windows.size());
+    result.skew_residual_s = std::sqrt(sum_sq / static_cast<double>(windows.size()));
+    result.skew_stderr = std::sqrt(sum_sq / static_cast<double>(windows.size() - 2) / line.sxx);
     return result;
 }
 

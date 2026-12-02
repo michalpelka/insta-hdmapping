@@ -58,6 +58,8 @@ Run `insta360-to-images --help` for the full set. The useful ones:
 | `--time-offset SECONDS` | Shift every written timestamp by SECONDS (fractional and negative both accepted), to align the clip against another clock. |
 | `--align-imus DIR` | Shift every timestamp onto an external IMU's clock (e.g. a Mandeye lidar logger), found by cross-correlating gyro magnitudes against `DIR/imu*.csv`. When those hold no samples (a Hesai-based Mandeye writes them header-only), the logger's Murata IMU in `DIR/MURATA_IMU/murata_imu*.csv` is used instead; `DIR` may also be that `MURATA_IMU` folder. Only one sensor is ever read, so point at `MURATA_IMU` to prefer it over a populated `imu*.csv`. Added to any `--time-offset`; needs the camera wall clock, so not with `--relative-time`. |
 | `--align-max-lag SECONDS` | Largest clock offset `--align-imus` searches, either direction. Default 60. `inf` searches every offset at which the two logs overlap by at least half the shorter one (slower on long recordings). |
+| `--align-skew` | With `--align-imus`, also fit the camera clock's drift: the gyro match is repeated in 10 s windows and a line (offset + ppm) is fitted through the per-window offsets, instead of one offset for the whole clip. The log reports the skew with its standard error. Falls back to the constant offset, with a warning, when fewer than three windows have enough motion. See [Clock skew](#clock-skew). |
+| `--insta-imu-lag SECONDS` | How late the camera stamps its IMU samples relative to the motion they measure; they are moved this much earlier. Default `0.0015` (1.5 ms, measured on an X6); `0` keeps the stamps as recorded. See [IMU stamp lag](#imu-stamp-lag). |
 | `-f`, `--force` | Write into a non-empty output directory. |
 
 ## Output layout
@@ -87,6 +89,39 @@ against whatever else you are logging.
 `--frame-step N` thins the export to every Nth frame -- `--frame-step 5` on a 30 fps
 clip leaves 6 images per second per lens. The kept frames keep their real timestamps, so the
 filenames stay directly comparable to a full export; `imu.csv` is never thinned.
+
+### IMU stamp lag
+
+The camera stamps each IMU sample about 1.5 ms after the motion it measured. That
+figure comes from an X6 (firmware v1.3.59) filming a GPS-PPS-locked strobe next to a
+GNSS-timed Murata IMU. The strobe timed every image row directly and put the trailer
+frame stamp at the end of the readout, while the gyro match against the Murata
+landed 1.43 ms and 1.56 ms early in two recordings. `--insta-imu-lag` (default
+`0.0015`) moves the IMU samples back by that much before anything else uses them;
+frame stamps are left alone. So:
+
+- without `--align-imus`, `imu.csv` rows come out 1.5 ms earlier than the raw
+  stamps and the frame filenames do not change;
+- with `--align-imus`, the gyro match runs on the corrected samples. The offset it
+  finds is therefore 1.5 ms larger: frames land 1.5 ms later on the reference clock
+  and `imu.csv` rows do not move.
+
+The strobe data cannot separate this lag from exactly which readout instant the frame
+stamp marks; end of readout is the best estimate. The lag has only been measured on
+the X6; pass `--insta-imu-lag 0` to turn it off.
+
+### Clock skew
+
+The camera clock does not run at exactly the rate of GPS time (the X6 above ran
++6.7 ppm fast), so a single `--align-imus` offset is only exact at the middle of the
+clip and drifts by `ppm x duration / 2` at the ends: 0.3 ms on a 90 s clip, 12 ms
+on an hour. `--align-skew` fits the rate as well. Each stamp `t` becomes
+`t + offset + skew x (t - anchor)`, with the anchor at the middle of the overlap.
+How well the skew is pinned down grows quickly with length: each 10 s window's
+offset scatters by about 0.1-0.2 ms, which leaves a standard error of about
++/-2.5 ppm on an 80 s clip but well under 1 ppm on ten minutes. Check the
+`+/-` in the log before relying on the value; on a short clip a skew within about
+twice its standard error is no better than none.
 
 ### `camera_info.yaml`
 
@@ -137,7 +172,8 @@ differ, and both are handled:
   the same lag can't be told from the file. So X6 filenames may sit up to ~0.1 s
   early against true UTC. `--align-imus` measures the real offset against your
   logger, so it absorbs this. Frame-to-frame and frame-to-IMU timing come from the
-  exposure record as before and are unaffected.
+  exposure record as before and are unaffected, apart from the 1.5 ms
+  [IMU stamp lag](#imu-stamp-lag) measured on this model.
 - **Only `offset_v3` calibration (field 111).** The X5 writes the 19-value-per-lens
   `offset_v2` and this newer 27-value `offset_v3` side by side; the X6 writes only
   the latter. It is the same Mei model with a fourth radial term (`k4 * r^8`) and
