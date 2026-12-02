@@ -6,6 +6,7 @@
 #include <cmath>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <stdexcept>
 
@@ -37,23 +38,34 @@ std::string lower(std::string text) {
     return text;
 }
 
-// Maps camera device microseconds to the nanosecond stamps written to disk.
+// Maps camera device microseconds to the nanosecond stamps written to disk. On the
+// wall clock a stamp t becomes t + offset + skew * (t - anchor), the form
+// TimeAlignment describes; relative time ignores skew (alignment needs the wall clock).
 class TimeBase {
 public:
-    TimeBase(std::optional<Clock> clock, int64_t origin_us, bool relative, double offset_s)
+    TimeBase(std::optional<Clock> clock, int64_t origin_us, bool relative, double offset_s,
+             double skew = 0.0, int64_t anchor_ns = 0)
         : clock_(relative ? std::nullopt : clock),
           origin_us_(origin_us),
-          offset_ns_(static_cast<int64_t>(std::llround(offset_s * 1e9))) {}
+          offset_ns_(static_cast<int64_t>(std::llround(offset_s * 1e9))),
+          skew_(skew),
+          anchor_ns_(anchor_ns) {}
 
     int64_t operator()(int64_t device_us) const {
-        if (clock_) return clock_->to_epoch_ns(device_us) + offset_ns_;
+        if (clock_) {
+            int64_t t = clock_->to_epoch_ns(device_us);
+            if (skew_ != 0.0) t += std::llround(skew_ * static_cast<double>(t - anchor_ns_));
+            return t + offset_ns_;
+        }
         return (device_us - origin_us_) * 1000 + offset_ns_;
     }
 
 private:
     std::optional<Clock> clock_;
     int64_t origin_us_;
-    int64_t offset_ns_;  // whole-timeline shift from Options::time_offset_s
+    int64_t offset_ns_;  // whole-timeline shift: --time-offset plus any IMU alignment
+    double skew_;        // camera clock rate error, from --align-skew
+    int64_t anchor_ns_;  // camera wall-clock time the skew pivots around
 };
 
 struct Camera {
@@ -282,6 +294,19 @@ Summary convert(const Options& options, const std::function<void(const std::stri
     } else if (options.include_imu) {
         summary.warnings.push_back("file carries no IMU record");
     }
+    // The camera stamps its IMU samples late; move them back onto the instant they
+    // measured before the origin, the alignment or imu.csv see them. Frames keep their
+    // stamps, so with --align-imus the frames are what shift (by +lag) on the
+    // reference clock.
+    const int64_t imu_lag_us = std::llround(options.imu_lag_s * 1e6);
+    if (imu_lag_us != 0 && !imu_samples.empty()) {
+        for (auto& sample : imu_samples) sample.device_us -= imu_lag_us;
+        std::ostringstream message;
+        message.precision(3);
+        message << std::fixed << "camera IMU stamps moved " << imu_lag_us / 1000.0
+                << " ms earlier (--insta-imu-lag)";
+        log(message.str());
+    }
 
     // The output starts at whichever stream begins first; the IMU typically runs for
     // about a second before the first encoded frame.
@@ -299,6 +324,8 @@ Summary convert(const Options& options, const std::function<void(const std::stri
         summary.warnings.push_back("metadata carries no wall-clock reference; timestamps start at zero");
     }
     double offset_s = options.time_offset_s;
+    double skew = 0.0;
+    int64_t skew_anchor_ns = 0;
     if (options.align_imu_dir) {
         if (!clock || options.relative_time) {
             throw std::runtime_error(
@@ -343,11 +370,41 @@ Summary convert(const Options& options, const std::function<void(const std::stri
         message << std::fixed << "IMU alignment: offset " << alignment.offset_s << " s, r = "
                 << alignment.correlation << " over " << alignment.overlap_s << " s";
         log(message.str());
+        if (options.align_skew) {
+            alignment = fit_clock_skew(reference, camera_gyro, alignment);
+            if (alignment.skew_windows == 0) {
+                summary.warnings.push_back(
+                    "too few 10 s windows with enough motion to fit a clock skew; using the "
+                    "constant offset only");
+            } else {
+                std::ostringstream skew_message;
+                skew_message.precision(3);
+                skew_message << std::fixed << "clock skew: " << std::showpos
+                             << alignment.skew * 1e6 << std::noshowpos << " +/- "
+                             << alignment.skew_stderr * 1e6 << " ppm from "
+                             << alignment.skew_windows << " windows, residual "
+                             << alignment.skew_residual_s * 1e3 << " ms; offset "
+                             << std::setprecision(6) << alignment.offset_s << " s at "
+                             << (alignment.anchor_ns - unshifted(origin_us)) / 1e9
+                             << " s into the clip";
+                log(skew_message.str());
+                if (std::abs(alignment.skew) > 50e-6) {
+                    summary.warnings.push_back("fitted clock skew of " +
+                                               std::to_string(alignment.skew * 1e6) +
+                                               " ppm is unusually large; check it before "
+                                               "trusting it");
+                }
+                summary.aligned_skew = alignment.skew;
+            }
+        }
         summary.aligned_offset_s = alignment.offset_s;
         summary.aligned_correlation = alignment.correlation;
         offset_s += alignment.offset_s;
+        skew = alignment.skew;
+        skew_anchor_ns = alignment.anchor_ns;
     }
-    TimeBase time_of(clock, origin_us, options.relative_time || !clock, offset_s);
+    TimeBase time_of(clock, origin_us, options.relative_time || !clock, offset_s, skew,
+                     skew_anchor_ns);
 
     // -- lenses -----------------------------------------------------------------
     std::vector<int> lens_order(container_probe.video.size());

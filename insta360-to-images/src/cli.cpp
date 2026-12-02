@@ -97,6 +97,11 @@ void print_usage() {
                  "                          any --time-offset)\n"
               << "  --align-max-lag SECONDS largest clock offset --align-imus searches; default 60,\n"
                  "                          'inf' searches every offset where the logs overlap\n"
+              << "  --align-skew            with --align-imus, also fit the camera clock's drift\n"
+                 "                          (ppm) from 10 s windows instead of one fixed offset\n"
+              << "  --insta-imu-lag SECONDS how late the camera stamps its IMU samples; they are\n"
+                 "                          moved this much earlier. Default 0.0015 (measured on\n"
+                 "                          an X6); 0 keeps the stamps as recorded\n"
               << "  --time-offset SECONDS   shift every written timestamp by SECONDS; may be\n"
               << "                          fractional or negative\n"
               << "  -f, --force             write into a non-empty output directory\n"
@@ -119,6 +124,8 @@ struct ParsedArgs {
     double time_offset_s = 0.0;
     std::optional<std::string> align_imu_dir;
     double align_max_lag_s = 60.0;
+    bool align_skew = false;
+    double imu_lag_s = 0.0015;
     bool force = false;
     bool quiet = false;
 };
@@ -172,6 +179,10 @@ std::optional<ParsedArgs> parse_args(int argc, char** argv) {
                 args.align_max_lag_s = parse_seconds(value, token);
                 if (args.align_max_lag_s <= 0) throw std::invalid_argument(token + " must be positive");
             }
+        } else if (token == "--align-skew") {
+            args.align_skew = true;
+        } else if (token == "--insta-imu-lag") {
+            args.imu_lag_s = parse_seconds(next_value(i, token), token);
         } else if (token == "-f" || token == "--force") {
             args.force = true;
         } else if (token == "-q" || token == "--quiet") {
@@ -188,6 +199,9 @@ std::optional<ParsedArgs> parse_args(int argc, char** argv) {
     if (!have_input) throw std::invalid_argument("input file is required");
     if (args.align_imu_dir && args.relative_time) {
         throw std::invalid_argument("--align-imus needs the camera wall clock; drop --relative-time");
+    }
+    if (args.align_skew && !args.align_imu_dir) {
+        throw std::invalid_argument("--align-skew fits the drift against --align-imus; pass that too");
     }
     return args;
 }
@@ -378,6 +392,8 @@ int main(int argc, char** argv) {
     options.time_offset_s = args.time_offset_s;
     options.align_imu_dir = args.align_imu_dir;
     options.align_max_lag_s = args.align_max_lag_s;
+    options.align_skew = args.align_skew;
+    options.imu_lag_s = args.imu_lag_s;
     options.include_imu = args.include_imu;
     options.include_camera_info = args.include_camera_info;
     options.force = args.force;

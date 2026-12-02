@@ -25,6 +25,13 @@ struct Options {
     // onto that IMU's clock by gyro cross-correlation (on top of time_offset_s).
     std::optional<std::string> align_imu_dir;
     double align_max_lag_s = 60.0;  // search window for that shift
+    // With align_imu_dir: also fit the camera clock's rate error (ppm drift) instead of
+    // a single constant shift.
+    bool align_skew = false;
+    // How long after the motion the camera stamps its IMU samples; they are moved this
+    // much earlier before anything else uses them. 1.5 ms was measured on an X6 against
+    // a PPS-locked strobe; 0 leaves the stamps as recorded.
+    double imu_lag_s = 0.0015;
     bool include_imu = true;
     bool include_camera_info = true;
     bool force = false;
@@ -38,6 +45,7 @@ struct Summary {
     std::vector<std::string> warnings;
     std::optional<double> aligned_offset_s;  // set when align_imu_dir was used
     double aligned_correlation = 0.0;
+    std::optional<double> aligned_skew;  // set when align_skew fitted one (-6.7e-6 = 6.7 ppm fast)
 
     int64_t total() const {
         int64_t sum = 0;

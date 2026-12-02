@@ -32,11 +32,19 @@ struct GyroSeries {
 // none of them holds samples.
 GyroSeries read_gyro_csv_dir(const std::string& dir);
 
+// A camera timestamp t (ns) lands on the reference clock at
+//   t + offset_s + skew * (t - anchor_ns)
+// so offset_s is the shift at anchor_ns and skew is the camera clock's rate error.
 struct TimeAlignment {
     double offset_s = 0.0;     // add to camera timestamps to land on the reference clock
     double correlation = 0.0;  // Pearson r of the magnitudes at that offset
     double overlap_s = 0.0;    // length of the stretch both series cover at that offset
     bool at_search_edge = false;  // the best lag sits at +/-max_lag_s: likely out of range
+    double skew = 0.0;         // reference s per camera s, minus 1 (-6.7e-6: camera 6.7 ppm fast)
+    int64_t anchor_ns = 0;     // camera time at which offset_s holds; the skew pivots there
+    int skew_windows = 0;      // windows the skew line was fitted to; 0 when none was fitted
+    double skew_residual_s = 0.0;  // RMS of the window offsets about the fitted line
+    double skew_stderr = 0.0;  // standard error of skew from that scatter (~2e-6 on 80 s)
 };
 
 // Finds the offset, within +/-max_lag_s (unbounded when infinite), that maximises the correlation between the
@@ -44,8 +52,18 @@ struct TimeAlignment {
 // 10 ms search is refined on a 1 ms grid and then to sub-millisecond by fitting a
 // parabola through the peak. Only lags where the two series overlap for at least
 // half of the shorter one are considered. Throws std::runtime_error if the series
-// are too short or never overlap enough.
+// are too short or never overlap enough. The result has no skew; its anchor_ns is
+// the middle of the overlap.
 TimeAlignment align_gyro_magnitudes(const GyroSeries& reference, const GyroSeries& camera,
                                     double max_lag_s);
+
+// Refines a constant-offset alignment into offset plus clock skew. The overlap is cut
+// into windows of window_s; in each, the lag is searched again around `initial`'s,
+// within 20 ms plus 100 ppm of the overlap. A line fitted through the per-window
+// offsets (one pass of outlier rejection) gives the skew. Windows with little motion
+// (r < 0.8) are dropped; when fewer than three remain, `initial` is returned
+// unchanged with skew_windows = 0.
+TimeAlignment fit_clock_skew(const GyroSeries& reference, const GyroSeries& camera,
+                             const TimeAlignment& initial, double window_s = 10.0);
 
 }  // namespace insta360
